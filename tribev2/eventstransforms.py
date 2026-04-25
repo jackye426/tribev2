@@ -104,8 +104,12 @@ class ExtractWordsFromAudio(EventsTransform):
         if language not in language_codes:
             raise ValueError(f"Language {language} not supported")
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        compute_type = "float16"
+        # WhisperX is executed in an isolated `uvx` environment, which may not have
+        # CUDA-enabled PyTorch even if this Python process does. To keep the pipeline
+        # robust on Windows, run WhisperX on CPU with an int8-friendly model.
+        device = "cpu"
+        whisperx_model = "small"
+        compute_type = "int8"
 
         with tempfile.TemporaryDirectory() as output_dir:
             logger.info("Running whisperx via uvx...")
@@ -114,7 +118,7 @@ class ExtractWordsFromAudio(EventsTransform):
                 "whisperx",
                 str(wav_filename),
                 "--model",
-                "large-v3",
+                whisperx_model,
                 "--language",
                 language_codes[language],
                 "--device",
@@ -132,6 +136,10 @@ class ExtractWordsFromAudio(EventsTransform):
             ]
             cmd = [c for c in cmd if c]  # remove empty args
             env = {k: v for k, v in os.environ.items() if k != "MPLBACKEND"}
+            # Windows often lacks symlink privileges (unless Developer Mode / admin).
+            # Force Hugging Face Hub to avoid symlinks to prevent WinError 1314 crashes.
+            env.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
+            env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             result = subprocess.run(cmd, capture_output=True, text=True, env=env)
             if result.returncode != 0:
                 raise RuntimeError(f"whisperx failed:\n{result.stderr}")

@@ -9,6 +9,8 @@
 import logging
 import typing as tp
 from pathlib import Path
+import json
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -44,6 +46,49 @@ VALID_SUFFIXES: dict[str, set[str]] = {
     "audio_path": {".wav", ".mp3", ".flac", ".ogg"},
     "video_path": {".mp4", ".avi", ".mkv", ".mov", ".webm"},
 }
+
+def _ffprobe_video_metadata(path: Path) -> tuple[float | None, float | None]:
+    """Best-effort duration (s) and fps using ffprobe.
+
+    Returns (duration, fps) or (None, None) if ffprobe is unavailable.
+    """
+    try:
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=r_frame_rate",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "json",
+            str(path),
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        meta = json.loads(out.decode("utf-8", errors="replace"))
+        duration = None
+        fps = None
+        try:
+            duration = float(meta.get("format", {}).get("duration"))
+        except Exception:
+            duration = None
+        try:
+            streams = meta.get("streams") or []
+            if streams:
+                r = streams[0].get("r_frame_rate")  # e.g. "30000/1001"
+                if isinstance(r, str) and "/" in r:
+                    num, den = r.split("/", 1)
+                    fps = float(num) / float(den)
+                elif isinstance(r, str):
+                    fps = float(r)
+        except Exception:
+            fps = None
+        return duration, fps
+    except Exception:
+        return None, None
 
 
 def download_file(url: str, path: str | Path) -> Path:
@@ -89,6 +134,20 @@ def get_audio_and_text_events(
                 RemoveMissing(),
             ]
         )
+    # Defensive sanitization: some Windows setups can surface filepaths as raw bytes
+    # (e.g. from external tooling). Ensure we always pass plain str paths to
+    # neuralset's event validators.
+    if "filepath" in events.columns:
+        def _to_text_path(x: tp.Any) -> tp.Any:
+            if x is None or (isinstance(x, float) and np.isnan(x)):
+                return x
+            if isinstance(x, (bytes, bytearray)):
+                return x.decode("utf-8", errors="replace")
+            return str(x)
+
+        events = events.copy()
+        events["filepath"] = events["filepath"].map(_to_text_path)
+
     events = standardize_events(events)
     for transform in transforms:
         events = transform(events)
@@ -202,10 +261,50 @@ class TribeModel(TribeExperiment):
             config_path = hf_hub_download(repo_id, "config.yaml")
             ckpt_path = hf_hub_download(repo_id, checkpoint_name)
         with open(config_path, "r") as f:
-            config = ConfDict(yaml.load(f, Loader=yaml.UnsafeLoader))
+            # Some published configs serialize pathlib.PosixPath objects.
+            # On Windows, instantiating PosixPath raises UnsupportedOperation,
+            # so we map those YAML tags to a platform-appropriate Path.
+            loader_cls = yaml.UnsafeLoader
+
+            def _construct_posixpath(loader: yaml.Loader, node: yaml.Node) -> Path:
+                parts = loader.construct_sequence(node)
+                return Path(*parts)
+
+            loader_cls.add_constructor(
+                "tag:yaml.org,2002:python/object/apply:pathlib.PosixPath",
+                _construct_posixpath,
+            )
+            loader_cls.add_constructor(
+                "tag:yaml.org,2002:python/object/apply:pathlib.WindowsPath",
+                _construct_posixpath,
+            )
+            config = ConfDict(yaml.load(f, Loader=loader_cls))
         for modality in ["text", "audio", "video"]:
             config[f"data.{modality}_feature.infra.folder"] = cache_folder
             config[f"data.{modality}_feature.infra.cluster"] = cluster
+
+        # Video features live under "image_feature" in the released config.
+        # Ensure its infra points to the local cache too (and avoid slurm/processpool defaults).
+        for k, v in [
+            ("data.image_feature.infra.folder", cache_folder),
+            ("data.image_feature.infra.cluster", cluster),
+        ]:
+            try:
+                config[k] = v
+            except Exception:
+                pass
+
+        # Force feature extractors to the requested device. Published configs
+        # default to CUDA; on CPU-only installs this would crash when models are moved to CUDA.
+        for k in [
+            "data.text_feature.device",
+            "data.audio_feature.device",
+            "data.image_feature.image.device",
+        ]:
+            try:
+                config[k] = device
+            except Exception:
+                pass
 
         for param in [
             "infra.workdir",
@@ -223,6 +322,21 @@ class TribeModel(TribeExperiment):
         if config_update is not None:
             config.update(config_update)
         xp = cls(**config)
+
+        # Ensure instantiated extractor objects use the requested device too.
+        # (Some nested configs can slip through the dotted-key override above.)
+        try:
+            xp.data.text_feature.device = device  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        try:
+            xp.data.audio_feature.device = device  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        try:
+            xp.data.image_feature.image.device = device  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
         logger.info(f"Loading model from {ckpt_path}")
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
@@ -245,6 +359,7 @@ class TribeModel(TribeExperiment):
         text_path: str | None = None,
         audio_path: str | None = None,
         video_path: str | None = None,
+        transcribe: bool = True,
     ) -> pd.DataFrame:
         """Build an events DataFrame from exactly one input source.
 
@@ -310,14 +425,22 @@ class TribeModel(TribeExperiment):
             ).get_events()
 
         event_type = "Audio" if audio_path is not None else "Video"
-        event = {
+        event: dict[str, tp.Any] = {
             "type": event_type,
             "filepath": str(path),
             "start": 0,
             "timeline": "default",
             "subject": "default",
         }
-        return get_audio_and_text_events(pd.DataFrame([event]))
+        if event_type == "Video":
+            duration, fps = _ffprobe_video_metadata(path)
+            if duration is not None:
+                event["duration"] = duration
+            if fps is not None:
+                event["frequency"] = fps
+        # If transcribe=False, we skip WhisperX and downstream text transforms.
+        # This still produces valid Audio/Video events for feature extraction.
+        return get_audio_and_text_events(pd.DataFrame([event]), audio_only=not transcribe)
 
     def predict(
         self, events: pd.DataFrame, verbose: bool = True
