@@ -47,6 +47,9 @@ VALID_SUFFIXES: dict[str, set[str]] = {
     "video_path": {".mp4", ".avi", ".mkv", ".mov", ".webm"},
 }
 
+# Only repositories vetted for the released weights may be fetched remotely.
+TRUSTED_HF_REPOS: set[str] = {"facebook/tribev2"}
+
 def _ffprobe_video_metadata(path: Path) -> tuple[float | None, float | None]:
     """Best-effort duration (s) and fps using ffprobe.
 
@@ -258,6 +261,11 @@ class TribeModel(TribeExperiment):
             from huggingface_hub import hf_hub_download
 
             repo_id = str(checkpoint_dir)
+            if repo_id not in TRUSTED_HF_REPOS:
+                raise ValueError(
+                    f"Refusing to download from untrusted Hugging Face repository "
+                    f"'{repo_id}'; allowed repositories: {sorted(TRUSTED_HF_REPOS)}"
+                )
             config_path = hf_hub_download(repo_id, "config.yaml")
             ckpt_path = hf_hub_download(repo_id, checkpoint_name)
         with open(config_path, "r") as f:
